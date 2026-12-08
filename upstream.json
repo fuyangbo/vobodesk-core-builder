@@ -1,0 +1,24 @@
+{
+  "name": "vobodesk-core",
+  "displayName": "VoboDesk Core",
+  "appName": "VoboDeskCore",
+  "bundleId": "top.7niao.vobodesk.core",
+  "license": "AGPL-3.0",
+  "repo": "https://github.com/rustdesk/rustdesk.git",
+  "tag": "1.5.4",
+  "commit": "244a2dc3e66453747902824b618f5a73dfd17d80",
+  "hbbCommonCommit": "4aa4ed26519b15ede45ca3fa5b955c687b4cd3ae",
+  "toolchain": {
+    "rustMac": "1.81",
+    "rustWin": "1.75",
+    "flutterWin": "3.24.5",
+    "flutterMacArm64": "3.44.9",
+    "flutterBridgeGen": "3.22.3",
+    "flutterRustBridgeVersion": "1.80.1",
+    "cargoExpandVersion": "1.0.95",
+    "llvmVersion": "15.0.6",
+    "vcpkgCommit": "9e593bb18ea69cc5095e012465dcd675a822ed0d",
+    "macDeploymentTarget": "12.3",
+    "windowsCustomEngineSha256": "ec8cabf36ee4ff24c8d98de25b00e70781eb03876265aee84d0fe554a110036e"
+  }
+}

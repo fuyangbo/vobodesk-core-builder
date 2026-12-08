@@ -1,0 +1,456 @@
+name: Build VoboDesk Core
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      core_version:
+        description: 'Release version without leading v (e.g. 0.3.0)'
+        required: false
+        default: '0.3.0'
+      create_release:
+        description: 'Publish GitHub Release with archives and core-manifest.json'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  read-upstream:
+    runs-on: ubuntu-latest
+    outputs:
+      repo: ${{ steps.meta.outputs.repo }}
+      tag: ${{ steps.meta.outputs.tag }}
+      commit: ${{ steps.meta.outputs.commit }}
+      rust_mac: ${{ steps.meta.outputs.rust_mac }}
+      rust_win: ${{ steps.meta.outputs.rust_win }}
+      flutter_win: ${{ steps.meta.outputs.flutter_win }}
+      flutter_mac_arm64: ${{ steps.meta.outputs.flutter_mac_arm64 }}
+      flutter_bridge_gen: ${{ steps.meta.outputs.flutter_bridge_gen }}
+      frb_version: ${{ steps.meta.outputs.frb_version }}
+      cargo_expand_version: ${{ steps.meta.outputs.cargo_expand_version }}
+      llvm_version: ${{ steps.meta.outputs.llvm_version }}
+      vcpkg_commit: ${{ steps.meta.outputs.vcpkg_commit }}
+      mac_deployment_target: ${{ steps.meta.outputs.mac_deployment_target }}
+      win_engine_sha256: ${{ steps.meta.outputs.win_engine_sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: meta
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const meta = JSON.parse(fs.readFileSync("upstream.json", "utf8"));
+            const out = process.env.GITHUB_OUTPUT;
+            const pairs = {
+              repo: meta.repo,
+              tag: meta.tag,
+              commit: meta.commit,
+              rust_mac: meta.toolchain.rustMac,
+              rust_win: meta.toolchain.rustWin,
+              flutter_win: meta.toolchain.flutterWin,
+              flutter_mac_arm64: meta.toolchain.flutterMacArm64,
+              flutter_bridge_gen: meta.toolchain.flutterBridgeGen,
+              frb_version: meta.toolchain.flutterRustBridgeVersion,
+              cargo_expand_version: meta.toolchain.cargoExpandVersion,
+              llvm_version: meta.toolchain.llvmVersion,
+              vcpkg_commit: meta.toolchain.vcpkgCommit,
+              mac_deployment_target: meta.toolchain.macDeploymentTarget,
+              win_engine_sha256: meta.toolchain.windowsCustomEngineSha256,
+            };
+            for (const [k, v] of Object.entries(pairs)) {
+              fs.appendFileSync(out, `${k}=${v}\n`);
+            }
+          '
+
+  generate-bridge:
+    needs: [read-upstream]
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        job:
+          - flutter_version: ${{ needs.read-upstream.outputs.flutter_bridge_gen }}
+            artifact_name: bridge-artifact
+            is_344: false
+          - flutter_version: ${{ needs.read-upstream.outputs.flutter_mac_arm64 }}
+            artifact_name: bridge-artifact-flutter-3.44
+            is_344: true
+    steps:
+      - name: Checkout core-builder
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Checkout pinned upstream RustDesk
+        uses: actions/checkout@v4
+        with:
+          repository: rustdesk/rustdesk
+          ref: ${{ needs.read-upstream.outputs.commit }}
+          path: upstream
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install prerequisites
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y \
+            clang cmake curl gcc git g++ libclang-dev libgtk-3-dev \
+            llvm-dev nasm ninja-build pkg-config wget
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ needs.read-upstream.outputs.rust_win }}
+          targets: x86_64-unknown-linux-gnu
+          components: rustfmt
+
+      - name: Install Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ matrix.job.flutter_version }}
+
+      - name: Prepare upstream sources and apply white-label patches
+        run: |
+          cd upstream
+          if [ "${{ matrix.job.is_344 }}" = "true" ]; then
+            bash .github/patches/apply_flutter_3.44_source_patches.sh
+          else
+            sed -i -e 's/extended_text: 14.0.0/extended_text: 13.0.0/g' flutter/pubspec.yaml
+            git apply .github/patches/flutter_3.22_bridge_pubspec.lock.diff
+          fi
+          node ../scripts/apply-whitelabel.mjs --src . --assets ../assets
+          pushd flutter && flutter pub get --enforce-lockfile && popd
+
+      - name: Install flutter_rust_bridge_codegen and generate bridge
+        run: |
+          cargo install cargo-expand --version "${{ needs.read-upstream.outputs.cargo_expand_version }}" --locked
+          cargo install flutter_rust_bridge_codegen --version "${{ needs.read-upstream.outputs.frb_version }}" --features "uuid" --locked
+          cd upstream
+          ~/.cargo/bin/flutter_rust_bridge_codegen \
+            --rust-input ./src/flutter_ffi.rs \
+            --dart-output ./flutter/lib/generated_bridge.dart \
+            --c-output ./flutter/macos/Runner/bridge_generated.h
+          cp ./flutter/macos/Runner/bridge_generated.h ./flutter/ios/Runner/bridge_generated.h
+
+      - name: Upload bridge artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.job.artifact_name }}
+          path: |
+            upstream/src/bridge_generated.rs
+            upstream/src/bridge_generated.io.rs
+            upstream/flutter/lib/generated_bridge.dart
+            upstream/flutter/lib/generated_bridge.freezed.dart
+            upstream/flutter/macos/Runner/bridge_generated.h
+            upstream/flutter/ios/Runner/bridge_generated.h
+
+  build-macos-arm64:
+    needs: [read-upstream, generate-bridge]
+    runs-on: macos-26
+    steps:
+      - name: Checkout core-builder
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Checkout pinned upstream RustDesk
+        uses: actions/checkout@v4
+        with:
+          repository: rustdesk/rustdesk
+          ref: ${{ needs.read-upstream.outputs.commit }}
+          path: upstream
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Restore bridge files
+        uses: actions/download-artifact@v4
+        with:
+          name: bridge-artifact-flutter-3.44
+          path: upstream
+
+      - name: Install build dependencies
+        run: |
+          brew install llvm gnu-sed
+          if ! command -v pkg-config >/dev/null 2>&1; then
+            brew install pkg-config
+          fi
+          curl -fsSL -o nasm-2.16.03-macosx.zip https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/macosx/nasm-2.16.03-macosx.zip
+          echo "0d29bcd8a5fc617333f4549c7c1f93d1866a4a0915c40359e0a8585bb1a5aa75  nasm-2.16.03-macosx.zip" | shasum -a 256 -c -
+          unzip -q nasm-2.16.03-macosx.zip
+          sudo cp nasm-2.16.03/nasm /usr/local/bin/nasm
+
+      - name: Install Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ needs.read-upstream.outputs.flutter_mac_arm64 }}
+
+      - name: Configure Flutter and patch upstream sources
+        run: |
+          flutter config --no-enable-swift-package-manager
+          FLUTTER_BIN_DIR="$(dirname "$(which flutter)")"
+          sed -i '' -e 's/_setFramesEnabledState(false);/\/\/_setFramesEnabledState(false);/g' "$FLUTTER_BIN_DIR/../packages/flutter/lib/src/scheduler/binding.dart"
+          export PATH="$(brew --prefix gnu-sed)/libexec/gnubin:$PATH"
+          cd upstream
+          bash .github/patches/apply_flutter_3.44_source_patches.sh
+          node ../scripts/apply-whitelabel.mjs --src . --assets ../assets
+          pushd flutter && flutter pub get --enforce-lockfile && popd
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ needs.read-upstream.outputs.rust_mac }}
+          targets: aarch64-apple-darwin
+          components: rustfmt
+
+      - name: Setup vcpkg
+        uses: lukka/run-vcpkg@v11
+        with:
+          vcpkgGitCommitId: ${{ needs.read-upstream.outputs.vcpkg_commit }}
+
+      - name: Install vcpkg dependencies
+        run: |
+          cd upstream
+          "$VCPKG_ROOT/vcpkg" install --triplet arm64-osx --x-install-root="$VCPKG_ROOT/installed"
+
+      - name: Build VoboDeskCore.app (arm64)
+        run: |
+          cd upstream
+          MIN_MACOS_VERSION="${{ needs.read-upstream.outputs.mac_deployment_target }}"
+          sed -i '' -e "s/MACOSX_DEPLOYMENT_TARGET\=[0-9]*.[0-9]*/MACOSX_DEPLOYMENT_TARGET=${MIN_MACOS_VERSION}/" build.py
+          sed -i '' -e "s/platform :osx, '.*'/platform :osx, '${MIN_MACOS_VERSION}'/" flutter/macos/Podfile
+          sed -i '' -e "s/osx_minimum_system_version = \"[0-9]*.[0-9]*\"/osx_minimum_system_version = \"${MIN_MACOS_VERSION}\"/" Cargo.toml
+          sed -i '' -e "s/MACOSX_DEPLOYMENT_TARGET = [0-9]*.[0-9]*;/MACOSX_DEPLOYMENT_TARGET = ${MIN_MACOS_VERSION};/g" flutter/macos/Runner.xcodeproj/project.pbxproj
+          export MACOSX_DEPLOYMENT_TARGET="${MIN_MACOS_VERSION}"
+          ./build.py --flutter --hwcodec --unix-file-copy-paste --screencapturekit
+
+      - name: Package VoboDeskCore-macos-arm64.tar.gz
+        run: |
+          APP_DIR="upstream/flutter/build/macos/Build/Products/Release/VoboDeskCore.app"
+          test -x "$APP_DIR/Contents/MacOS/VoboDeskCore"
+          bash upstream/.github/scripts/sign-macos-app.sh \
+            "$APP_DIR" \
+            - \
+            upstream/flutter/macos/Runner/Release.entitlements
+          mkdir -p dist
+          COPYFILE_DISABLE=1 tar -C "upstream/flutter/build/macos/Build/Products/Release" -czf "dist/VoboDeskCore-macos-arm64.tar.gz" "VoboDeskCore.app"
+          shasum -a 256 "dist/VoboDeskCore-macos-arm64.tar.gz"
+
+      - name: Upload macOS core archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: vobodesk-core-macos-arm64
+          path: dist/VoboDeskCore-macos-arm64.tar.gz
+          if-no-files-found: error
+
+  build-windows-x64:
+    needs: [read-upstream, generate-bridge]
+    runs-on: windows-2022
+    steps:
+      - name: Checkout core-builder
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Checkout pinned upstream RustDesk
+        uses: actions/checkout@v4
+        with:
+          repository: rustdesk/rustdesk
+          ref: ${{ needs.read-upstream.outputs.commit }}
+          path: upstream
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Restore bridge files
+        uses: actions/download-artifact@v4
+        with:
+          name: bridge-artifact
+          path: upstream
+
+      - name: Install LLVM and Clang
+        uses: KyleMayes/install-llvm-action@v2
+        with:
+          version: ${{ needs.read-upstream.outputs.llvm_version }}
+
+      - name: Install Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ needs.read-upstream.outputs.flutter_win }}
+          architecture: x64
+
+      - name: Replace Flutter Windows x64 engine and apply Flutter patch
+        shell: pwsh
+        run: |
+          flutter precache --windows
+          $engineZip = "windows-x64-release.zip"
+          Invoke-WebRequest -Uri "https://github.com/rustdesk/engine/releases/download/main/windows-x64-release.zip" -OutFile $engineZip
+          $expectedSha = "${{ needs.read-upstream.outputs.win_engine_sha256 }}".ToUpperInvariant()
+          $actualSha = (Get-FileHash $engineZip -Algorithm SHA256).Hash.ToUpperInvariant()
+          if ($actualSha -ne $expectedSha) {
+            throw "windows-x64-release.zip SHA-256 mismatch: expected $expectedSha, got $actualSha"
+          }
+          Expand-Archive -Path $engineZip -DestinationPath windows-x64-release -Force
+          $flutterRoot = Split-Path -Parent (Split-Path -Parent (Get-Command flutter).Source)
+          $engineDest = Join-Path $flutterRoot "bin\cache\artifacts\engine\windows-x64-release"
+          Copy-Item -Recurse -Force -Path "windows-x64-release\*" -Destination $engineDest
+
+      - name: Apply Flutter SDK patch and white-label patches
+        shell: bash
+        run: |
+          FLUTTER_ROOT_DIR="$(dirname "$(dirname "$(which flutter)")")"
+          cp upstream/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff "$FLUTTER_ROOT_DIR/"
+          (cd "$FLUTTER_ROOT_DIR" && git apply flutter_3.24.4_dropdown_menu_enableFilter.diff)
+          cd upstream
+          node ../scripts/apply-whitelabel.mjs --src . --assets ../assets
+          pushd flutter && flutter pub get --enforce-lockfile && popd
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ needs.read-upstream.outputs.rust_win }}
+          targets: x86_64-pc-windows-msvc
+          components: rustfmt
+
+      - name: Setup vcpkg
+        uses: lukka/run-vcpkg@v11
+        with:
+          vcpkgDirectory: C:\vcpkg
+          vcpkgGitCommitId: ${{ needs.read-upstream.outputs.vcpkg_commit }}
+
+      - name: Install vcpkg dependencies
+        shell: bash
+        env:
+          VCPKG_DEFAULT_HOST_TRIPLET: x64-windows-static
+        run: |
+          cd upstream
+          "$VCPKG_ROOT/vcpkg" install --triplet x64-windows-static --x-install-root="$VCPKG_ROOT/installed"
+
+      - name: Build vobodesk-core.exe (x64)
+        shell: pwsh
+        run: |
+          Set-Location upstream
+          python3 .\build.py --portable --flutter --skip-portable-pack --hwcodec --vram
+
+      - name: Package VoboDeskCore-windows-x64.zip
+        shell: pwsh
+        run: |
+          $releaseDir = "upstream\flutter\build\windows\x64\runner\Release"
+          if (-not (Test-Path "$releaseDir\vobodesk-core.exe")) {
+            throw "Missing vobodesk-core.exe in $releaseDir"
+          }
+          if (-not (Test-Path "$releaseDir\data")) {
+            throw "Missing Flutter data directory in $releaseDir"
+          }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Compress-Archive -Path "$releaseDir\*" -DestinationPath "dist\VoboDeskCore-windows-x64.zip" -Force
+          Get-FileHash "dist\VoboDeskCore-windows-x64.zip" -Algorithm SHA256
+
+      - name: Upload Windows core archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: vobodesk-core-windows-x64
+          path: dist/VoboDeskCore-windows-x64.zip
+          if-no-files-found: error
+
+  release:
+    needs: [read-upstream, build-macos-arm64, build-windows-x64]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout core-builder
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Download platform archives
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Generate core-manifest.json
+        id: manifest
+        env:
+          INPUT_VERSION: ${{ inputs.core_version }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          UPSTREAM_TAG: ${{ needs.read-upstream.outputs.tag }}
+          UPSTREAM_COMMIT: ${{ needs.read-upstream.outputs.commit }}
+          REPO_SLUG: ${{ github.repository }}
+        run: |
+          node -e '
+            const crypto = require("node:crypto");
+            const fs = require("node:fs");
+            const path = require("node:path");
+
+            const macFile = "VoboDeskCore-macos-arm64.tar.gz";
+            const winFile = "VoboDeskCore-windows-x64.zip";
+            const sha256 = (p) => crypto.createHash("sha256").update(fs.readFileSync(p)).digest("hex");
+
+            const rawRef = process.env.REF_NAME || "";
+            const isTag = process.env.REF_TYPE === "tag";
+            const version = isTag ? rawRef.replace(/^v/, "") : (process.env.INPUT_VERSION || "0.3.0").replace(/^v/, "");
+            const releaseTag = isTag ? rawRef : `v${version}`;
+            const repoSlug = process.env.REPO_SLUG;
+            const baseUrl = `https://github.com/${repoSlug}/releases/download/${releaseTag}`;
+
+            const manifest = {
+              version,
+              upstreamTag: process.env.UPSTREAM_TAG,
+              upstreamCommit: process.env.UPSTREAM_COMMIT,
+              builtAt: new Date().toISOString(),
+              artifacts: {
+                "darwin-arm64": {
+                  filename: macFile,
+                  url: `${baseUrl}/${macFile}`,
+                  sha256: sha256(path.join("release-artifacts", macFile)),
+                  archiveType: "tar.gz",
+                },
+                "win32-x64": {
+                  filename: winFile,
+                  url: `${baseUrl}/${winFile}`,
+                  sha256: sha256(path.join("release-artifacts", winFile)),
+                  archiveType: "zip",
+                },
+              },
+            };
+
+            fs.writeFileSync("release-artifacts/core-manifest.json", JSON.stringify(manifest, null, 2) + "\n");
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `release_tag=${releaseTag}\n`);
+            console.log(JSON.stringify(manifest, null, 2));
+          '
+
+      - name: Upload core-manifest.json artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: core-manifest
+          path: release-artifacts/core-manifest.json
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: ${{ github.ref_type == 'tag' || inputs.create_release != false }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.manifest.outputs.release_tag }}
+          name: VoboDesk Core ${{ steps.manifest.outputs.release_tag }}
+          files: |
+            release-artifacts/VoboDeskCore-macos-arm64.tar.gz
+            release-artifacts/VoboDeskCore-windows-x64.zip
+            release-artifacts/core-manifest.json
